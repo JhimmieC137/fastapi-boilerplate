@@ -1,0 +1,84 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environment
+venv/
+ENV/
+Pipfile
+Pipfile.lock
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local development
+.env
+.env.*
+*.log
+logs/
+media/
+static/
+uploads/
+
+# Docker
+docker-compose.yml
+
+# Tests
+tests/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Documentation
+docs/
+*.md
+!README.md
+!deployment_guide.md
+
+# Cloud deployment
+kubernetes/
+
+# Database files
+*.sql
+*.db
+*.sqlite
+
+# Seed files
+*seed*.py
+*seed*.sql
+create_tables.py
+database_overview.sh
+verify_imports.py
+generate_admin_sql.py
+
+# Production fixes documentation
+*_FIXES_*.md
+*_FIX_*.md
+*_README.md
+!README.md

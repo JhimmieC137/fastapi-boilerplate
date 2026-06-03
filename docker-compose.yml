@@ -1,0 +1,59 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    working_dir: /app
+    container_name: aparte_api
+    hostname: api
+    ports:
+      - "8008:8000"
+    networks:
+      - backend
+    tty: true
+    restart: on-failure
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - .:/app
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+  db:
+    image: postgres:15-alpine # Upgraded to 15 to match modern standards
+    container_name: aparte_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data/
+    ports:
+      - "5435:5432" # Local machine uses 5435, Docker uses 5432
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    env_file:
+      - .env
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:alpine # Using standard image instead of a custom build
+    container_name: aparte_redis
+    hostname: redis
+    ports:
+      - "6379:6379"
+    networks:
+      - backend
+
+networks:
+  backend:
+    driver: "bridge"
+
+volumes:
+  postgres_data:

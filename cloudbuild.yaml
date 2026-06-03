@@ -1,0 +1,224 @@
+steps:
+  # Build the container image
+  - name: 'gcr.io/cloud-builders/docker'
+    args: 
+      - 'build'
+      - '-t'
+      - 'europe-west1-docker.pkg.dev/$PROJECT_ID/aparte/aparte-api:$SHORT_SHA'
+      - '-t'
+      - 'europe-west1-docker.pkg.dev/$PROJECT_ID/aparte/aparte-api:latest'
+      - '.'
+
+  # Push the container image to Artifact Registry
+  - name: 'gcr.io/cloud-builders/docker'
+    args: 
+      - 'push'
+      - '--all-tags'
+      - 'europe-west1-docker.pkg.dev/$PROJECT_ID/aparte/aparte-api'
+
+  # Step 3: Deploy DB init job (create-or-update). Connects to private Cloud SQL via Unix socket.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'db-job-deploy'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'jobs'
+      - 'deploy'
+      - '${_DB_JOB_NAME}'
+      - '--image=europe-west1-docker.pkg.dev/$PROJECT_ID/aparte/aparte-api:$SHORT_SHA'
+      - '--region=europe-west1'
+      - '--set-cloudsql-instances=${_CLOUD_SQL_CONNECTION_NAME}'
+      # NOTE: `gcloud run jobs deploy` doesn't accept --clear-vpc-connector
+      # (only `gcloud run jobs update` does). If a legacy connector ever ends
+      # up attached to this job, clear it manually with:
+      #   gcloud run jobs update ${_DB_JOB_NAME} --region=europe-west1 --clear-vpc-connector
+      - '--network=${_VPC_NETWORK}'
+      - '--subnet=${_VPC_SUBNET}'
+      - '--vpc-egress=${_VPC_EGRESS}'
+      - '--task-timeout=900'
+      - '--max-retries=1'
+      - '--parallelism=1'
+      - '--tasks=1'
+      - '--command=bash'
+      - '--args=scripts/db_init.sh'
+      - '--set-env-vars=ENV=${_ENV},DATABASE_URI=postgresql://${_POSTGRES_USER}:${_POSTGRES_PASSWORD}@/aparte?host=/cloudsql/${_CLOUD_SQL_CONNECTION_NAME},POSTGRES_USER=${_POSTGRES_USER},POSTGRES_PASSWORD=${_POSTGRES_PASSWORD},POSTGRES_DB=${_POSTGRES_DB},CLOUD_SQL_CONNECTION_NAME=${_CLOUD_SQL_CONNECTION_NAME},SECRET_KEY=${_SECRET_KEY}'
+
+  # Step 4: Execute the DB init job and wait for it to finish before deploying the service.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'db-job-run'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'jobs'
+      - 'execute'
+      - '${_DB_JOB_NAME}'
+      - '--region=europe-west1'
+      - '--wait'
+
+  # Deploy container image to Cloud Run
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'deploy'
+      - '${_SERVICE_NAME}'
+      - '--image'
+      - 'europe-west1-docker.pkg.dev/$PROJECT_ID/aparte/aparte-api:$SHORT_SHA'
+      - '--region'
+      - 'europe-west1'
+      - '--platform'
+      - 'managed'
+      - '--allow-unauthenticated'
+      
+      # Resource allocation
+      - '--memory'
+      - '1Gi'
+      - '--cpu'
+      - '1'
+      - '--timeout'
+      - '300'
+      - '--concurrency'
+      - '80'
+      
+      # Scaling configuration
+      - '--min-instances'
+      - '0'
+      - '--max-instances'
+      - '10'
+      
+      # Cloud SQL connection
+      - '--add-cloudsql-instances'
+      - '${_CLOUD_SQL_CONNECTION_NAME}'
+
+      # Direct VPC egress so the Auth Proxy reaches Cloud SQL via private IP
+      # AND outbound HTTPS (Monnify, Paystack, Postmark, etc.) egresses via
+      # the Cloud NAT static IP that's allowlisted in those vendors.
+      #
+      # NOTE: --clear-vpc-connector is intentionally NOT passed here because
+      # gcloud refuses to combine it with --vpc-egress=all-traffic (validator
+      # bug — it doesn't recognise --network/--subnet as a replacement egress
+      # source in the same call). If a service still has a legacy Serverless
+      # VPC Access connector attached, clear it ONCE manually before the
+      # first deploy in that environment:
+      #   Console: Cloud Run → service → Edit & deploy new revision →
+      #     Networking tab → set "Egress" to "Route only requests to private
+      #     IPs to the VPC", Save. Then re-edit, "VPC connector" → "None",
+      #     Save. Cloud Build can take it from there on subsequent deploys.
+      # CLI alternative:
+      #   gcloud run services update ${_SERVICE_NAME} --region=europe-west1 \
+      #     --clear-vpc-connector --vpc-egress=private-ranges-only
+      - '--network=${_VPC_NETWORK}'
+      - '--subnet=${_VPC_SUBNET}'
+      - '--vpc-egress=${_VPC_EGRESS}'
+
+      # Health check configuration
+      - '--cpu-boost'
+      - '--port'
+      - '8080'
+      
+      # Environment variables (Core Settings)
+      - '--update-env-vars'
+      - 'ENV=${_ENV},HOST=0.0.0.0,WORKERS=2,DATABASE_URI=postgresql://${_POSTGRES_USER}:${_POSTGRES_PASSWORD}@/aparte?host=/cloudsql/${_CLOUD_SQL_CONNECTION_NAME},SECRET_KEY=${_SECRET_KEY},POSTMARK_API_KEY=${_POSTMARK_API_KEY},EMAILS_FROM_EMAIL=${_EMAILS_FROM_EMAIL},EMAILS_FROM_NAME=${_EMAILS_FROM_NAME},POSTMARK_TEMPLATE_VERIFY_EMAIL=${_POSTMARK_TEMPLATE_VERIFY_EMAIL},POSTMARK_TEMPLATE_GUEST_WELCOME_EMAIL=${_POSTMARK_TEMPLATE_GUEST_WELCOME_EMAIL},POSTMARK_TEMPLATE_RESET_PASSWORD_OTP=${_POSTMARK_TEMPLATE_RESET_PASSWORD_OTP},POSTMARK_TEMPLATE_UPDATE_PASSWORD=${_POSTMARK_TEMPLATE_UPDATE_PASSWORD},POSTMARK_TEMPLATE_RESEND_OTP=${_POSTMARK_TEMPLATE_RESEND_OTP},POSTMARK_TEMPLATE_PHONE_OTP_FALLBACK=${_POSTMARK_TEMPLATE_PHONE_OTP_FALLBACK},POSTMARK_TEMPLATE_BOOKING_PENDING=${_POSTMARK_TEMPLATE_BOOKING_PENDING},POSTMARK_TEMPLATE_BOOKING_CONFIRMATION=${_POSTMARK_TEMPLATE_BOOKING_CONFIRMATION},POSTMARK_TEMPLATE_BOOKING_CANCELLATION=${_POSTMARK_TEMPLATE_BOOKING_CANCELLATION},POSTMARK_TEMPLATE_BOOKING_REQUEST_RECEIVED=${_POSTMARK_TEMPLATE_BOOKING_REQUEST_RECEIVED},POSTMARK_TEMPLATE_BOOKING_REQUEST_APPROVED=${_POSTMARK_TEMPLATE_BOOKING_REQUEST_APPROVED},POSTMARK_TEMPLATE_BOOKING_REQUEST_REJECTED=${_POSTMARK_TEMPLATE_BOOKING_REQUEST_REJECTED},POSTMARK_TEMPLATE_PAYMENT_SUCCESS=${_POSTMARK_TEMPLATE_PAYMENT_SUCCESS},POSTMARK_TEMPLATE_PAYMENT_FAILED=${_POSTMARK_TEMPLATE_PAYMENT_FAILED},POSTMARK_TEMPLATE_WITHDRAWAL_INITIATED=${_POSTMARK_TEMPLATE_WITHDRAWAL_INITIATED},POSTMARK_TEMPLATE_WITHDRAWAL_SUCCESS=${_POSTMARK_TEMPLATE_WITHDRAWAL_SUCCESS},POSTMARK_TEMPLATE_WITHDRAWAL_FAILED=${_POSTMARK_TEMPLATE_WITHDRAWAL_FAILED},GCS_PROJECT_ID=${_GCS_PROJECT_ID},GCS_BUCKET_NAME=${_GCS_BUCKET_NAME},GCS_CREDENTIALS_FILE=${_GCS_CREDENTIALS_FILE},DEFAULT_PAYMENT_PROVIDER=${_DEFAULT_PAYMENT_PROVIDER},MONNIFY_BASE_URL=${_MONNIFY_BASE_URL},MONNIFY_API_KEY=${_MONNIFY_API_KEY},MONNIFY_SECRET_KEY=${_MONNIFY_SECRET_KEY},MONNIFY_CONTRACT_CODE=${_MONNIFY_CONTRACT_CODE},MONNIFY_WALLET_ACCOUNT_NUMBER=${_MONNIFY_WALLET_ACCOUNT_NUMBER},PAYSTACK_PUBLIC_KEY=${_PAYSTACK_PUBLIC_KEY},PAYSTACK_SECRET_KEY=${_PAYSTACK_SECRET_KEY},FLUTTERWAVE_SECRET_KEY=${_FLUTTERWAVE_SECRET_KEY},TERMII_API_KEY=${_TERMII_API_KEY},TERMII_SENDER_ID=${_TERMII_SENDER_ID},TERMII_CHANNEL=${_TERMII_CHANNEL},KUDISMS_BASE_URL=${_KUDISMS_BASE_URL},KUDISMS_API_KEY=${_KUDISMS_API_KEY},KUDISMS_SENDER_ID=${_KUDISMS_SENDER_ID},KUDISMS_APP_NAME_CODE=${_KUDISMS_APP_NAME_CODE},KUDISMS_OTP_TEMPLATE_CODE=${_KUDISMS_OTP_TEMPLATE_CODE},SMS_PROVIDER_DEFAULT=${_SMS_PROVIDER_DEFAULT},TEST_OTP_ENABLED=${_TEST_OTP_ENABLED},TEST_OTP_CODE=${_TEST_OTP_CODE},AGENT_BOOKING_CHARGE=${_AGENT_BOOKING_CHARGE},OWNER_BOOKING_CHARGE=${_OWNER_BOOKING_CHARGE},SENTRY_DSN=${_SENTRY_DSN},SENTRY_ENABLE_TRACING=true,SENTRY_SEND_DEFAULT_PII=false,SHOW_DOCS=true,GOOGLE_MAPS_API_KEY=${_GOOGLE_MAPS_API_KEY},GOOGLE_CLIENT_ID=${_GOOGLE_CLIENT_ID},GOOGLE_CLIENT_SECRET=${_GOOGLE_CLIENT_SECRET},ADMIN_URL=${_ADMIN_URL},FRONTEND_URL=${_FRONTEND_URL}'
+
+images:
+  - 'europe-west1-docker.pkg.dev/$PROJECT_ID/aparte/aparte-api'
+
+# Substitution variables with defaults
+substitutions:
+  _ENV: 'production'
+  _SERVICE_NAME: 'aparte-api'
+  _DB_JOB_NAME: 'aparte-db-init'
+  _CLOUD_SQL_CONNECTION_NAME: 'your-project:europe-west1:aparte-db'
+  _POSTGRES_USER: 'postgres'
+  _POSTGRES_PASSWORD: 'changeme'  # Set in trigger
+  _POSTGRES_DB: 'aparte'
+
+  # Direct VPC egress: lets the Auth Proxy in the Cloud Run service + db-init job
+  # reach Cloud SQL over private IP. Required once public IP is disabled on the
+  # instance. Override in the trigger if a custom VPC is used.
+  _VPC_NETWORK: 'aparte-vpc'
+  _VPC_SUBNET: 'aparte-connector-subnet'              # europe-west1 subnet name
+  # `all-traffic` routes external HTTPS through the VPC too, so outbound calls
+  # to Monnify/Paystack/etc. egress via Cloud NAT's static IP — required for
+  # Monnify's IP allowlist on the disbursement API. `private-ranges-only` would
+  # leak external traffic out random Google IPs, breaking the allowlist.
+  _VPC_EGRESS: 'all-traffic'
+  
+  _SECRET_KEY: 'changeme-minimum-32-characters-required'  # Set in trigger
+  
+  _REDIS_HOST: 'localhost'
+  _REDIS_PORT: '6379'
+  _REDIS_PASSWORD: ''
+  
+  _POSTMARK_API_KEY: ''  # Set in trigger
+  _EMAILS_FROM_EMAIL: 'support@aparteng.com'
+  _EMAILS_FROM_NAME: 'AparteNG'
+  
+  _POSTMARK_TEMPLATE_VERIFY_EMAIL: ''
+  _POSTMARK_TEMPLATE_GUEST_WELCOME_EMAIL: ''
+  _POSTMARK_TEMPLATE_RESET_PASSWORD_OTP: ''
+  _POSTMARK_TEMPLATE_UPDATE_PASSWORD: ''
+  _POSTMARK_TEMPLATE_RESEND_OTP: ''
+  _POSTMARK_TEMPLATE_PHONE_OTP_FALLBACK: ''  # Phone OTP delivered via email (DND-block fallback)
+  _POSTMARK_TEMPLATE_BOOKING_PENDING: ''
+  _POSTMARK_TEMPLATE_BOOKING_CONFIRMATION: ''
+  _POSTMARK_TEMPLATE_BOOKING_CANCELLATION: ''
+  _POSTMARK_TEMPLATE_BOOKING_REQUEST_RECEIVED: ''  # Request-to-Book: owner notification
+  _POSTMARK_TEMPLATE_BOOKING_REQUEST_APPROVED: ''  # Request-to-Book: guest approval email
+  _POSTMARK_TEMPLATE_BOOKING_REQUEST_REJECTED: ''  # Request-to-Book: guest rejection email
+  _POSTMARK_TEMPLATE_PAYMENT_SUCCESS: ''
+  _POSTMARK_TEMPLATE_PAYMENT_FAILED: ''
+  _POSTMARK_TEMPLATE_WITHDRAWAL_INITIATED: ''
+  _POSTMARK_TEMPLATE_WITHDRAWAL_SUCCESS: ''
+  _POSTMARK_TEMPLATE_WITHDRAWAL_FAILED: ''
+  
+  _GCS_PROJECT_ID: '$PROJECT_ID'
+  _GCS_BUCKET_NAME: 'aparte-media'
+  _GCS_CREDENTIALS_FILE: ''
+  
+  _DEFAULT_PAYMENT_PROVIDER: 'MONNIFY'
+  _MONNIFY_BASE_URL: 'https://api.monnify.com'
+  _MONNIFY_API_KEY: ''  # Set in trigger
+  _MONNIFY_SECRET_KEY: ''  # Set in trigger
+  _MONNIFY_CONTRACT_CODE: ''  # Set in trigger
+  _MONNIFY_WALLET_ACCOUNT_NUMBER: ''  # Set in trigger
+  
+  _PAYSTACK_PUBLIC_KEY: ''  # Set in trigger
+  _PAYSTACK_SECRET_KEY: ''  # Set in trigger
+  _FLUTTERWAVE_SECRET_KEY: ''  # Set in trigger
+  _TERMII_API_KEY: ''  # Set in trigger
+  _TERMII_SENDER_ID: 'Aparté'
+  _TERMII_CHANNEL: 'generic'  # 'generic' or 'dnd' — dnd requires separate Termii DND approval
+
+  # KudiSMS (alternative SMS provider — toggle via integration_configs.SMS_PROVIDER)
+  _KUDISMS_BASE_URL: 'https://my.kudisms.net/api'
+  _KUDISMS_API_KEY: ''  # Set in trigger
+  _KUDISMS_SENDER_ID: 'Aparte'  # Must be an approved Corporate Sender ID
+  _KUDISMS_APP_NAME_CODE: ''  # Approved at https://my.kudisms.net/user/ssoan
+  _KUDISMS_OTP_TEMPLATE_CODE: ''  # Approved at https://my.kudisms.net/user/csomt
+  _SMS_PROVIDER_DEFAULT: 'termii'  # Fallback when integration_configs.SMS_PROVIDER unset
+
+  # Test OTP (staging/QA only — production hard-rejects this flag via the
+  # `test_otp_active` property in core/config.py). When TEST_OTP_ENABLED=true:
+  #   - Real SMS sends are short-circuited (no credits burned on fake numbers)
+  #   - The TEST_OTP_CODE is accepted for any email/phone verification
+  _TEST_OTP_ENABLED: 'false'  # Set to 'true' in the staging trigger only
+  _TEST_OTP_CODE: '000000'
+
+  _AGENT_BOOKING_CHARGE: '0.05'
+  _OWNER_BOOKING_CHARGE: '0.90'
+  
+  _SENTRY_DSN: ''  # Optional
+
+  _GOOGLE_MAPS_API_KEY: '' # Set in trigger
+  _GOOGLE_CLIENT_ID: '' # Set in trigger
+  _GOOGLE_CLIENT_SECRET: '' # Set in trigger
+
+  _ADMIN_URL: 'https://admin.aparteng.com'
+  _FRONTEND_URL: 'https://aparteng.com'
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
+
+timeout: 1200s  # 20 minutes
